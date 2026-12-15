@@ -3,15 +3,16 @@ name: Daily menu
 
 on:
   schedule:
-    # Runs at 08:15 and 09:15 UTC on weekdays. menu.py only posts on the run that
-    # falls in the 10:00 hour Ljubljana time, so this works in both winter and summer time.
-    - cron: "15 8,9 * * 1-5"
-  workflow_dispatch: # "Run workflow" button – posts immediately, for testing
+    # Starts at 07:20 and 08:20 UTC on weekdays. menu.py only works in the run that
+    # starts between 9:00 and 10:10 Ljubljana time (works in winter and summer time),
+    # then posts at 9:30 and, if something new appears, again at 9:45 and 10:00.
+    - cron: "20 7,8 * * 1-5"
+  workflow_dispatch: # "Run workflow" button – one full post immediately, for testing
 
 jobs:
   post:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -22,7 +23,7 @@ jobs:
 
       - run: pip install -r requirements.txt
 
-      - run: python menu.py
+      - run: python -u menu.py
         env:
           TEAMS_WEBHOOK: ${{ secrets.TEAMS_WEBHOOK }}
           FORCE: ${{ github.event_name == 'workflow_dispatch' }}

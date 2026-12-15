@@ -4,8 +4,11 @@ Malica bot – posts today's lunch menus to the Teams group chat "Malica".
 Runs on GitHub Actions (see .github/workflows/menu.yml). Locally:
     pip install -r requirements.txt
     python menu.py --dry-run        # prints the card JSON, posts nothing
-    python menu.py --dry-run --debug   # also saves what Facebook returned
-    TEAMS_WEBHOOK=... python menu.py --force   # posts right now
+    python menu.py --dry-run --debug   # also saves what each source returned
+    TEAMS_WEBHOOK=... python menu.py --force   # one full post right now
+    python menu.py --dry-run --test-slots      # runs the 3 rounds 1 minute apart
+
+Scheduled run: posts at 9:30, then at 9:45 and 10:00 only restaurants that are new or changed.
 
 Edit SOURCES below to add / change restaurants.
 """
@@ -14,8 +17,9 @@ import json
 import os
 import re
 import sys
+import time
 import xml.etree.ElementTree as ET
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from email.utils import parsedate_to_datetime
 from io import BytesIO
 from urllib.parse import quote, urljoin
@@ -25,7 +29,8 @@ import requests
 from bs4 import BeautifulSoup
 
 TZ = ZoneInfo("Europe/Ljubljana")
-POST_HOUR = 10  # local hour the scheduled run is allowed to post in (cron runs at 9:15 and 10:15 local)
+SLOTS = ["09:30", "09:45", "10:00"]  # first full post, then follow-ups with new/changed restaurants
+START_WINDOW = ("09:00", "10:10")   # a scheduled run only works if it starts in this local-time window
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                     "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"}
 
@@ -53,6 +58,7 @@ SOURCES = [
         "rss": None,  # e.g. "https://rss.app/feeds/XXXX.xml" if direct reading gets blocked
         "parser": "krcma",
         "note": "Poleg tega stalna ponudba: burgerji, solatni krožniki, čevapčiči, kebab …",
+        "phones": True,  # show phone number(s) found in the post
         "enabled": True,
     },
     {
@@ -62,6 +68,7 @@ SOURCES = [
         "rss": None,
         "parser": "zlata",
         "note": "Poleg tega stalna ponudba (burgerji, žar, solatni krožniki …) in praznični meni 17 €.",
+        "phones": True,
         "enabled": True,
     },
     {
@@ -393,6 +400,22 @@ def fb_posts_from_plugin(page_url):
     return [(newest, text)]
 
 
+PHONE_RE = re.compile(r"(?<![\d,.])(?:\+386[\s-]?|0)(\d{1,2})[\s/.-]?(\d{3})[\s.-]?(\d{2,3})(?:[\s.-]?(\d{2}))?(?![\d,])")
+
+
+def find_phones(text: str) -> list[str]:
+    out = []
+    for m in PHONE_RE.finditer(text):
+        digits = "0" + "".join(g for g in m.groups() if g)
+        if len(digits) != 9:
+            continue
+        pretty = f"{digits[:3]} {digits[3:6]} {digits[6:]}" if digits[1] != "1" \
+            else f"{digits[:2]} {digits[2:5]} {digits[5:7]} {digits[7:]}"
+        if pretty not in out:
+            out.append(pretty)
+    return out
+
+
 def fetch_facebook(src, today: date):
     posts = fb_posts_from_rss(src["rss"]) if src.get("rss") else fb_posts_from_plugin(src["page"])
     parser = PARSERS[src.get("parser", "generic")]
@@ -401,6 +424,7 @@ def fetch_facebook(src, today: date):
             continue  # newest post is older than today → menu not posted yet
         items = parser(text)
         if items:
+            src["found_phones"] = find_phones(text)
             return items
     return None
 
@@ -457,8 +481,10 @@ FETCHERS = {"facebook": fetch_facebook, "website": fetch_website, "pdf": fetch_p
 # ---------------------------------------------------------------------------
 # Teams card
 # ---------------------------------------------------------------------------
-def section(title, link, items, error=False, note=None):
+def section(title, link, items, error=False, note=None, phones=None, updated=False):
     head = f"🍽️ [{title}]({link})" if link else f"🍽️ {title}"
+    if updated:
+        head += " – posodobljeno"
     blocks = [{"type": "TextBlock", "text": head, "weight": "Bolder", "size": "Medium",
                "separator": True, "spacing": "Medium"}]
     if error:
@@ -472,13 +498,16 @@ def section(title, link, items, error=False, note=None):
              "items": [{"type": "TextBlock", "text": name, "wrap": True}]},
             {"type": "Column", "width": "auto",
              "items": [{"type": "TextBlock", "text": price, "weight": "Bolder"}]}]})
+    if phones and items:
+        blocks.append({"type": "TextBlock", "text": "📞 Naročila: " + " · ".join(phones),
+                       "wrap": True, "size": "Small", "spacing": "Small"})
     if note and items:
         blocks.append({"type": "TextBlock", "text": note, "isSubtle": True, "wrap": True, "size": "Small"})
     return blocks
 
 
-def build_payload(today: date, blocks):
-    title = f"Malice – {DAYS[today.weekday()]}, {today.day}. {today.month}."
+def build_payload(today: date, blocks, title=None):
+    title = title or f"Malice – {DAYS[today.weekday()]}, {today.day}. {today.month}."
     card = {
         "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
         "type": "AdaptiveCard",
@@ -491,42 +520,101 @@ def build_payload(today: date, blocks):
 
 
 # ---------------------------------------------------------------------------
-def main():
-    dry = "--dry-run" in sys.argv
-    force = dry or "--force" in sys.argv or os.getenv("FORCE", "").lower() == "true"
-    now = datetime.now(TZ)
-    today = now.date()
-
-    if not force and (now.weekday() >= 5 or now.hour != POST_HOUR):
-        print(f"Not posting now ({now:%a %H:%M} local).")
-        return
-
-    blocks, found = [], 0
+def collect(today: date) -> list[dict]:
+    results = []
     for src in SOURCES:
         if not src.get("enabled"):
             continue
-        link = src.get("page") or src.get("url")
+        r = {"name": src["name"], "link": src.get("page") or src.get("url"), "items": None,
+             "error": False, "note": src.get("note"), "phones": None}
+        src.pop("found_phones", None)
         try:
-            items = FETCHERS[src["kind"]](src, today)
-            link = src.get("link", link)
-            found += bool(items)
-            print(f"{src['name']}: {len(items or [])} items")
-            blocks += section(src["name"], link, items, note=src.get("note"))
+            r["items"] = FETCHERS[src["kind"]](src, today)
+            r["link"] = src.get("link", r["link"])
+            if src.get("phones"):
+                r["phones"] = src.get("found_phones") or None
+            print(f"{src['name']}: {len(r['items'] or [])} items" + (f", 📞 {r['phones']}" if r["phones"] else ""))
         except Exception as e:
             print(f"::warning::{src['name']} failed: {e}")
-            blocks += section(src["name"], link, None, error=True)
+            r["error"] = True
+        results.append(r)
+    return results
 
-    if not found and not force:
-        print("No menus found anywhere (holiday?) – not posting.")
-        return
 
-    payload = build_payload(today, blocks)
+def send(payload, dry):
     if dry:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return
     r = requests.post(os.environ["TEAMS_WEBHOOK"], json=payload, timeout=30)
-    r.raise_for_status()
+    if not r.ok:  # print Teams' explanation, but never the webhook URL (it's a secret)
+        print(f"::error::Teams webhook answered {r.status_code}: {r.text[:2000]}")
+        print(f"Payload size: {len(json.dumps(payload, ensure_ascii=False).encode())} bytes")
+        sys.exit(1)
     print("Posted to Teams:", r.status_code)
+
+
+def blocks_for(results, posted=None):
+    blocks = []
+    for r in results:
+        blocks += section(r["name"], r["link"], r["items"], error=r["error"], note=r["note"],
+                          phones=r["phones"], updated=bool(posted and posted.get(r["name"])))
+    return blocks
+
+
+def at(today: date, hhmm: str) -> datetime:
+    h, m = map(int, hhmm.split(":"))
+    return datetime(today.year, today.month, today.day, h, m, tzinfo=TZ)
+
+
+def main():
+    dry = "--dry-run" in sys.argv
+    test_slots = "--test-slots" in sys.argv
+    force = "--force" in sys.argv or os.getenv("FORCE", "").lower() == "true"
+    now = datetime.now(TZ)
+    today = now.date()
+
+    # Manual run / plain dry run: one full post right now, no waiting.
+    if (force or dry) and not test_slots:
+        send(build_payload(today, blocks_for(collect(today))), dry)
+        return
+
+    if test_slots:
+        slots = [now.replace(second=0, microsecond=0) + timedelta(minutes=i) for i in range(len(SLOTS))]
+    else:
+        if now.weekday() >= 5 or not (at(today, START_WINDOW[0]) <= now <= at(today, START_WINDOW[1])):
+            print(f"Not a posting time ({now:%a %H:%M} local) – exiting.")
+            return
+        slots = [at(today, s) for s in SLOTS]
+
+    posted = {}  # restaurant name -> items already posted today
+    first_done = False
+    for i, slot in enumerate(slots):
+        now = datetime.now(TZ)
+        if i < len(slots) - 1 and now >= slots[i + 1]:
+            print(f"Skipping the {slot:%H:%M} round (started late).")
+            continue
+        if now < slot:
+            print(f"Waiting until {slot:%H:%M} …", flush=True)
+            time.sleep((slot - now).total_seconds())
+        print(f"--- round {slot:%H:%M} ---", flush=True)
+        results = collect(today)
+
+        if not first_done:
+            if not any(r["items"] for r in results):
+                print("No menus yet – nothing posted this round.")
+                continue
+            send(build_payload(today, blocks_for(results)), dry)
+            first_done = True
+        else:
+            new = [r for r in results if r["items"] and r["items"] != posted.get(r["name"])]
+            if not new:
+                print("Nothing new – not posting.")
+                continue
+            title = f"Dopolnitev ob {slot:%H:%M} – {DAYS[today.weekday()]}, {today.day}. {today.month}."
+            send(build_payload(today, blocks_for(new, posted), title), dry)
+        for r in results:
+            if r["items"]:
+                posted[r["name"]] = r["items"]
 
 
 if __name__ == "__main__":
