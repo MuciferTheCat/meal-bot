@@ -1,0 +1,7 @@
+# debug output from --debug
+debug_*.txt
+debug_*.html
+
+# local Python stuff
+.venv/
+__pycache__/
