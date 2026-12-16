@@ -3,11 +3,19 @@ name: Daily menu
 
 on:
   schedule:
-    # Starts at 07:20 and 08:20 UTC on weekdays. menu.py only works in the run that
-    # starts between 9:00 and 10:10 Ljubljana time (works in winter and summer time),
-    # then posts at 9:30 and, if something new appears, again at 9:45 and 10:00.
-    - cron: "20 7,8 * * 1-5"
-  workflow_dispatch: # "Run workflow" button – one full post immediately, for testing
+    - cron: "25 9 * * 1-5"
+      timezone: "Europe/Ljubljana"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "now = one full post immediately · scheduled = rounds at 9:30 / 9:45 / 10:00"
+        type: choice
+        default: now
+        options: [now, scheduled]
+
+concurrency: # never two runs at the same time; a queued duplicate starts too late and exits
+  group: daily-menu
+  cancel-in-progress: false
 
 jobs:
   post:
@@ -26,4 +34,4 @@ jobs:
       - run: python -u menu.py
         env:
           TEAMS_WEBHOOK: ${{ secrets.TEAMS_WEBHOOK }}
-          FORCE: ${{ github.event_name == 'workflow_dispatch' }}
+          FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode != 'scheduled' }}
