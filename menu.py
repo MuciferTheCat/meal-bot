@@ -1,5 +1,5 @@
 """
-Malica bot - posts today's lunch menus to the Teams group chat "Malica".
+Malica bot – posts today's lunch menus to the Teams group chat "Malica".
 
 Runs on GitHub Actions (see .github/workflows/menu.yml). Locally:
     pip install -r requirements.txt
@@ -7,6 +7,10 @@ Runs on GitHub Actions (see .github/workflows/menu.yml). Locally:
     python menu.py --dry-run --debug   # also saves what each source returned
     TEAMS_WEBHOOK=... python menu.py --force   # one full post right now
     python menu.py --dry-run --test-slots      # runs the 3 rounds 1 minute apart
+
+Scheduled run: posts at 9:30, then at 9:45 and 10:00 only restaurants that are new or changed.
+
+Edit SOURCES below to add / change restaurants.
 """
 
 import json
@@ -25,8 +29,8 @@ import requests
 from bs4 import BeautifulSoup
 
 TZ = ZoneInfo("Europe/Ljubljana")
-SLOTS = ["09:30", "09:45", "10:00"]
-START_WINDOW = ("09:00", "09:40")
+SLOTS = ["09:30", "09:45", "10:00"]  # first full post, then follow-ups with new/changed restaurants
+START_WINDOW = ("09:00", "09:40")   # a scheduled run only works if it starts in this window (late duplicates exit)
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                     "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"}
 
@@ -51,10 +55,10 @@ SOURCES = [
         "name": "Krčma Direžin",
         "kind": "facebook",
         "page": "https://www.facebook.com/KrcmaDirezin/",
-        "rss": None,
+        "rss": None,  # e.g. "https://rss.app/feeds/XXXX.xml" if direct reading gets blocked
         "parser": "krcma",
         "note": "Poleg tega stalna ponudba: burgerji, solatni krožniki, čevapčiči, kebab …",
-        "phones": True,
+        "phones": True,  # show phone number(s) found in the post
         "enabled": True,
     },
     {
@@ -84,6 +88,7 @@ SOURCES = [
     {
         "name": "Pekarna Pečjak",
         "kind": "pdf",
+        # same file name every week; ?t=... is added automatically so no old copy is served
         "url": "https://www.pekarna-pecjak.si/wp-content/uploads/Pecjak-Tedenski-jedilnik.pdf",
         "stop": ["jedi po narocilu", "pice", "pizze", "solate"],
         "enabled": True,
